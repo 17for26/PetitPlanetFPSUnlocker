@@ -31,6 +31,13 @@ static void write_log(const char* fmt, ...) {
 
 static constexpr int32_t TARGET_FPS = 120;
 
+// 3 offset terakhir dari v1.8 (yang sukses 86.5 FPS) yang belum diuji
+static constexpr uintptr_t REMAINING_OFFSETS[3] = {
+    0x19a2fd0, // Slot [0]
+    0x1a8c078, // Slot [1]
+    0x19a6504  // Slot [2]
+};
+
 struct MemRange {
     uintptr_t start;
     uintptr_t end;
@@ -41,20 +48,6 @@ struct UnityMemoryInfo {
     uintptr_t unity_base = 0;
     std::vector<MemRange> rw_ranges;
 };
-
-struct CandidateSlot {
-    uintptr_t offset;
-    volatile int32_t* ptr;
-    int32_t init_val;
-    int score;
-};
-
-static bool is_eliminated_offset(uintptr_t off) {
-    // 0x1abb148 & 0x1abb14c = shader/bloom (bikin silau putih)
-    // 0x1a72770 & 0x19ac5e8 = sudah diuji di v1.9 (tetap 30 FPS)
-    return off == 0x1abb148 || off == 0x1abb14c ||
-           off == 0x1a72770 || off == 0x19ac5e8;
-}
 
 static bool inspect_unity_memory(UnityMemoryInfo& out) {
     FILE* fp = fopen("/proc/self/maps", "r");
@@ -162,6 +155,16 @@ static bool inspect_unity_memory(UnityMemoryInfo& out) {
     return !out.rw_ranges.empty();
 }
 
+static volatile int32_t* get_safe_unity_ptr(const UnityMemoryInfo& uinfo, uintptr_t off) {
+    uintptr_t target = uinfo.unity_base + off;
+    for (const auto& r : uinfo.rw_ranges) {
+        if (target >= r.start && (target + 4) <= r.end) {
+            return reinterpret_cast<volatile int32_t*>(target);
+        }
+    }
+    return nullptr;
+}
+
 static int read_manual_slot_override() {
     FILE* f = fopen("/sdcard/Android/data/com.HoYoverse.Planet/files/fps_slot.txt", "r");
     if (!f) return -1;
@@ -172,7 +175,7 @@ static int read_manual_slot_override() {
 }
 
 static void memory_fps_worker() {
-    write_log("[v2.0] Thread memory_fps_worker dimulai (Filtered 5-Candidate Mode)...");
+    write_log("[v2.1] Thread memory_fps_worker dimulai (Direct 3-Finalist Mode)...");
 
     UnityMemoryInfo uinfo;
     for (int i = 0; i < 200; ++i) {
@@ -185,112 +188,39 @@ static void memory_fps_worker() {
         return;
     }
 
-    size_t total_slots = 0;
-    for (const auto& r : uinfo.rw_ranges) {
-        total_slots += (r.end - r.start) / 4;
+    volatile int32_t* ptrs[3] = {nullptr, nullptr, nullptr};
+    bool logged_30[3] = {false, false, false};
+
+    for (int k = 0; k < 3; ++k) {
+        ptrs[k] = get_safe_unity_ptr(uinfo, REMAINING_OFFSETS[k]);
+        write_log("SLOT [%d] -> +0x%zx (%s)",
+                  k, REMAINING_OFFSETS[k], ptrs[k] ? "VALID" : "OUT_OF_RANGE");
     }
 
-    // State: 0=belum, 1=pernah (-1/60/120) saat loading, 2=kandidat berubah ke 30
-    std::vector<uint8_t> states(total_slots, 0);
-    std::vector<int32_t> init_vals(total_slots, 0);
-    std::vector<CandidateSlot> candidates;
-
-    bool collecting = false;
-    bool locked = false;
-    auto collect_start = std::chrono::steady_clock::now();
+    size_t last_logged_idx = 9999;
 
     while (true) {
-        if (!locked) {
-            size_t idx = 0;
-            for (const auto& r : uinfo.rw_ranges) {
-                auto* ptr = reinterpret_cast<volatile int32_t*>(r.start);
-                size_t count = (r.end - r.start) / 4;
+        int manual = read_manual_slot_override();
+        size_t active_idx = (manual >= 0 && manual < 3) ? static_cast<size_t>(manual) : 0;
 
-                for (size_t i = 0; i < count; ++i, ++idx) {
-                    uintptr_t off = r.offset_base + (i * 4);
-                    if (is_eliminated_offset(off)) continue;
-
-                    int32_t val = ptr[i];
-                    uint8_t st = states[idx];
-
-                    if (st == 1) {
-                        if (val == 30) {
-                            states[idx] = 2;
-                            if (!collecting) {
-                                collecting = true;
-                                collect_start = std::chrono::steady_clock::now();
-                                write_log("INFO: Transisi gameplay terdeteksi, mengumpulkan kandidat selama 3 detik...");
-                            }
-                            candidates.push_back({off, &ptr[i], init_vals[idx], 0});
-                        } else if (val != -1 && val != 60 && val != 120) {
-                            states[idx] = 0;
-                        }
-                    } else if (st == 0) {
-                        if (val == -1 || val == 60 || val == 120) {
-                            states[idx] = 1;
-                            init_vals[idx] = val;
-                        }
-                    }
-                }
+        for (int k = 0; k < 3; ++k) {
+            if (ptrs[k] && !logged_30[k] && *ptrs[k] == 30) {
+                logged_30[k] = true;
+                write_log("INFO: Slot [%d] (+0x%zx) berubah menjadi 30 di gameplay",
+                          k, REMAINING_OFFSETS[k]);
             }
+        }
 
-            if (collecting) {
-                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - collect_start
-                ).count();
+        if (active_idx != last_logged_idx) {
+            last_logged_idx = active_idx;
+            write_log("LOCK: Mengunci HANYA slot [%zu] (+0x%zx) -> %d FPS",
+                      active_idx, REMAINING_OFFSETS[active_idx], TARGET_FPS);
+        }
 
-                if (elapsed >= 3000 && !candidates.empty()) {
-                    for (size_t c = 0; c < candidates.size(); ++c) {
-                        bool is_adjacent = false;
-                        for (size_t o = 0; o < candidates.size(); ++o) {
-                            if (c == o) continue;
-                            uintptr_t diff = (candidates[c].offset > candidates[o].offset)
-                                                 ? (candidates[c].offset - candidates[o].offset)
-                                                 : (candidates[o].offset - candidates[c].offset);
-                            if (diff <= 8) {
-                                is_adjacent = true;
-                                break;
-                            }
-                        }
-
-                        int score = 0;
-                        if (!is_adjacent) score += 200;
-                        if (candidates[c].init_val == -1) score += 40;
-                        else if (candidates[c].init_val == 60) score += 30;
-                        candidates[c].score = score;
-                    }
-
-                    std::sort(candidates.begin(), candidates.end(),
-                              [](const CandidateSlot& a, const CandidateSlot& b) {
-                                  if (a.score != b.score) return a.score > b.score;
-                                  return a.offset < b.offset;
-                              });
-
-                    write_log("INFO: Terkumpul %zu kandidat bersih:", candidates.size());
-                    for (size_t c = 0; c < candidates.size(); ++c) {
-                        write_log("  [%zu] +0x%zx (init=%d, score=%d)",
-                                  c, candidates[c].offset, candidates[c].init_val, candidates[c].score);
-                    }
-
-                    locked = true;
-                }
-            }
-        } else if (!candidates.empty()) {
-            int manual = read_manual_slot_override();
-            size_t active_idx = (manual >= 0 && static_cast<size_t>(manual) < candidates.size())
-                                    ? static_cast<size_t>(manual)
-                                    : 0;
-
-            static size_t last_logged_idx = 9999;
-            if (active_idx != last_logged_idx) {
-                last_logged_idx = active_idx;
-                write_log("LOCK: Mengunci HANYA slot [%zu] (+0x%zx) -> %d FPS",
-                          active_idx, candidates[active_idx].offset, TARGET_FPS);
-            }
-
-            int32_t cur = *candidates[active_idx].ptr;
+        if (ptrs[active_idx]) {
+            int32_t cur = *ptrs[active_idx];
             if (cur == 30 || cur == 60) {
-                *candidates[active_idx].ptr = TARGET_FPS;
+                *ptrs[active_idx] = TARGET_FPS;
             }
         }
 
@@ -321,7 +251,7 @@ public:
         if (is_target) {
             remove("/sdcard/Android/data/com.HoYoverse.Planet/files/petit_fps.log");
             remove("/sdcard/Android/data/com.HoYoverse.Planet/files/fps_slot.txt");
-            write_log("[v2.0] Injeksi berhasil ke com.HoYoverse.Planet");
+            write_log("[v2.1] Injeksi berhasil ke com.HoYoverse.Planet");
             std::thread(memory_fps_worker).detach();
         }
     }

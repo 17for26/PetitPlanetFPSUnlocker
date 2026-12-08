@@ -15,6 +15,7 @@ jobs:
         run: |
           mkdir -p include src
           curl -fSL https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/master/module/jni/zygisk.hpp -o include/zygisk.hpp
+          sed -i 's/ZYGISK_API_VERSION 5/ZYGISK_API_VERSION 4/' include/zygisk.hpp
           curl -fSL https://raw.githubusercontent.com/Rprop/And64InlineHook/master/And64InlineHook.hpp -o include/And64InlineHook.hpp
           curl -fSL https://raw.githubusercontent.com/Rprop/And64InlineHook/master/And64InlineHook.cpp -o src/And64InlineHook.cpp
 
@@ -34,7 +35,7 @@ jobs:
         run: |
           mkdir -p out/zygisk
           cp build/arm64-v8a.so out/zygisk/arm64-v8a.so
-          printf "id=petit_planet_fps_unlocker\nname=Petit Planet FPS Unlocker\nversion=v1.0\nversionCode=1\nauthor=Custom\ndescription=Unlock 30 FPS cap in com.HoYoverse.Planet\n" > out/module.prop
+          printf "id=petit_planet_fps_unlocker\nname=Petit Planet FPS Unlocker\nversion=v1.3\nversionCode=3\nauthor=Custom\ndescription=Unlock 30 FPS cap in com.HoYoverse.Planet\n" > out/module.prop
           cd out && zip -r9 ../PetitPlanetFPSUnlocker.zip module.prop zygisk/
 
       - name: Upload Module Artifact

@@ -40,17 +40,21 @@ struct MemRange {
 struct UnityMemoryInfo {
     uintptr_t unity_base = 0;
     std::vector<MemRange> rw_ranges;
-    std::vector<std::pair<uintptr_t, uintptr_t>> exec_ranges;
 };
 
 struct CandidateSlot {
     uintptr_t offset;
     volatile int32_t* ptr;
     int32_t init_val;
-    int xref_count;
-    size_t min_func_bytes;
     int score;
 };
+
+static bool is_eliminated_offset(uintptr_t off) {
+    // 0x1abb148 & 0x1abb14c = shader/bloom (bikin silau putih)
+    // 0x1a72770 & 0x19ac5e8 = sudah diuji di v1.9 (tetap 30 FPS)
+    return off == 0x1abb148 || off == 0x1abb14c ||
+           off == 0x1a72770 || off == 0x19ac5e8;
+}
 
 static bool inspect_unity_memory(UnityMemoryInfo& out) {
     FILE* fp = fopen("/proc/self/maps", "r");
@@ -80,7 +84,6 @@ static bool inspect_unity_memory(UnityMemoryInfo& out) {
     uintptr_t unity_base = 0;
     uintptr_t load_bias = 0;
     std::vector<std::pair<uintptr_t, uintptr_t>> elf_rw_segs;
-    std::vector<std::pair<uintptr_t, uintptr_t>> elf_exec_segs;
 
     for (const auto& m : maps) {
         if (m.inode == 0 || m.perms[0] != 'r' || m.perms[3] != 'p') continue;
@@ -128,11 +131,10 @@ static bool inspect_unity_memory(UnityMemoryInfo& out) {
         unity_base = m.start;
         load_bias = bias;
         for (int i = 0; i < ehdr->e_phnum; ++i) {
-            if (phdrs[i].p_type == PT_LOAD) {
+            if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_W)) {
                 uintptr_t s = load_bias + phdrs[i].p_vaddr;
                 uintptr_t e = s + phdrs[i].p_memsz;
-                if (phdrs[i].p_flags & PF_W) elf_rw_segs.emplace_back(s, e);
-                if (phdrs[i].p_flags & PF_X) elf_exec_segs.emplace_back(s, e);
+                elf_rw_segs.emplace_back(s, e);
             }
         }
         break;
@@ -142,7 +144,6 @@ static bool inspect_unity_memory(UnityMemoryInfo& out) {
 
     out.unity_base = unity_base;
     out.rw_ranges.clear();
-    out.exec_ranges = elf_exec_segs;
 
     for (const auto& seg : elf_rw_segs) {
         for (const auto& m : maps) {
@@ -161,90 +162,6 @@ static bool inspect_unity_memory(UnityMemoryInfo& out) {
     return !out.rw_ranges.empty();
 }
 
-static size_t estimate_func_bytes(const uint32_t* insns, size_t count, size_t idx) {
-    size_t start_idx = idx;
-    size_t min_back = (idx > 128) ? (idx - 128) : 0;
-    for (size_t k = idx; k > min_back; --k) {
-        uint32_t insn = insns[k - 1];
-        if (insn == 0xD65F03C0) { // RET sebelumnya
-            start_idx = k;
-            break;
-        }
-        // STP X29, X30, [SP, ...]
-        if ((insn & 0xFFC07FFF) == 0xA9007BFD || (insn & 0xFFC07FFF) == 0xA9807BFD) {
-            start_idx = k - 1;
-            break;
-        }
-    }
-
-    size_t end_idx = idx;
-    size_t max_fwd = std::min(count, idx + 128);
-    for (size_t k = idx; k < max_fwd; ++k) {
-        if (insns[k] == 0xD65F03C0) { // RET
-            end_idx = k + 1;
-            break;
-        }
-    }
-
-    if (end_idx <= start_idx) return 4096;
-    return (end_idx - start_idx) * 4;
-}
-
-static void analyze_xrefs(const std::vector<std::pair<uintptr_t, uintptr_t>>& exec_ranges,
-                          uintptr_t target_addr, int& out_xrefs, size_t& out_min_func_bytes) {
-    out_xrefs = 0;
-    out_min_func_bytes = 4096;
-
-    uintptr_t target_page = target_addr & ~0xFFFULL;
-    uint32_t target_page_off = static_cast<uint32_t>(target_addr & 0xFFFULL);
-
-    for (const auto& range : exec_ranges) {
-        const uint32_t* insns = reinterpret_cast<const uint32_t*>(range.first);
-        size_t count = (range.second - range.first) / 4;
-
-        for (size_t i = 0; i < count; ++i) {
-            uint32_t insn = insns[i];
-            if ((insn & 0x9F000000) != 0x90000000) continue; // ADRP
-
-            uint32_t rd = insn & 0x1F;
-            int64_t immlo = (insn >> 29) & 0x3;
-            int64_t immhi = (insn >> 5) & 0x7FFFF;
-            int64_t imm21 = (immhi << 2) | immlo;
-            if (imm21 & (1LL << 20)) imm21 |= ~((1LL << 21) - 1);
-
-            uintptr_t pc = reinterpret_cast<uintptr_t>(&insns[i]);
-            uintptr_t page = (pc & ~0xFFFULL) + (imm21 << 12);
-            if (page != target_page) continue;
-
-            size_t lookahead = std::min(count, i + 10);
-            for (size_t k = i + 1; k < lookahead; ++k) {
-                uint32_t next = insns[k];
-                uint32_t rn = (next >> 5) & 0x1F;
-                if (rn != rd) continue;
-
-                bool matched_off = false;
-                // LDR Wt, [Xn, #imm12*4] atau STR Wt, [Xn, #imm12*4]
-                if ((next & 0xFFC00000) == 0xB9400000 || (next & 0xFFC00000) == 0xB9000000) {
-                    uint32_t off = ((next >> 10) & 0xFFF) * 4;
-                    if (off == target_page_off) matched_off = true;
-                }
-                // ADD Xd, Xn, #imm12
-                else if ((next & 0xFFC00000) == 0x91000000) {
-                    uint32_t off = (next >> 10) & 0xFFF;
-                    if (off == target_page_off) matched_off = true;
-                }
-
-                if (matched_off) {
-                    out_xrefs++;
-                    size_t fsize = estimate_func_bytes(insns, count, i);
-                    if (fsize < out_min_func_bytes) out_min_func_bytes = fsize;
-                    break;
-                }
-            }
-        }
-    }
-}
-
 static int read_manual_slot_override() {
     FILE* f = fopen("/sdcard/Android/data/com.HoYoverse.Planet/files/fps_slot.txt", "r");
     if (!f) return -1;
@@ -255,7 +172,7 @@ static int read_manual_slot_override() {
 }
 
 static void memory_fps_worker() {
-    write_log("[v1.9] Thread memory_fps_worker dimulai (Single-Slot Mode)...");
+    write_log("[v2.0] Thread memory_fps_worker dimulai (Filtered 5-Candidate Mode)...");
 
     UnityMemoryInfo uinfo;
     for (int i = 0; i < 200; ++i) {
@@ -273,42 +190,43 @@ static void memory_fps_worker() {
         total_slots += (r.end - r.start) / 4;
     }
 
-    // State: 0=belum, 1=pernah (-1 atau 120) saat loading, 2=kandidat berubah ke 30
+    // State: 0=belum, 1=pernah (-1/60/120) saat loading, 2=kandidat berubah ke 30
     std::vector<uint8_t> states(total_slots, 0);
     std::vector<int32_t> init_vals(total_slots, 0);
     std::vector<CandidateSlot> candidates;
+
+    bool collecting = false;
     bool locked = false;
+    auto collect_start = std::chrono::steady_clock::now();
 
     while (true) {
         if (!locked) {
             size_t idx = 0;
-            bool any_new_30 = false;
-
             for (const auto& r : uinfo.rw_ranges) {
                 auto* ptr = reinterpret_cast<volatile int32_t*>(r.start);
                 size_t count = (r.end - r.start) / 4;
 
                 for (size_t i = 0; i < count; ++i, ++idx) {
+                    uintptr_t off = r.offset_base + (i * 4);
+                    if (is_eliminated_offset(off)) continue;
+
                     int32_t val = ptr[i];
                     uint8_t st = states[idx];
 
                     if (st == 1) {
                         if (val == 30) {
                             states[idx] = 2;
-                            any_new_30 = true;
-                            candidates.push_back({
-                                r.offset_base + (i * 4),
-                                &ptr[i],
-                                init_vals[idx],
-                                0,
-                                4096,
-                                0
-                            });
-                        } else if (val != -1 && val != 120) {
+                            if (!collecting) {
+                                collecting = true;
+                                collect_start = std::chrono::steady_clock::now();
+                                write_log("INFO: Transisi gameplay terdeteksi, mengumpulkan kandidat selama 3 detik...");
+                            }
+                            candidates.push_back({off, &ptr[i], init_vals[idx], 0});
+                        } else if (val != -1 && val != 60 && val != 120) {
                             states[idx] = 0;
                         }
                     } else if (st == 0) {
-                        if (val == -1 || val == 120) {
+                        if (val == -1 || val == 60 || val == 120) {
                             states[idx] = 1;
                             init_vals[idx] = val;
                         }
@@ -316,72 +234,46 @@ static void memory_fps_worker() {
                 }
             }
 
-            if (any_new_30 && !candidates.empty()) {
-                // Tunggu 200ms agar semua transisi scene selesai terkumpul dalam satu batch
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (collecting) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - collect_start
+                ).count();
 
-                // Kumpulkan juga variabel yang berubah di dalam 200ms tersebut
-                idx = 0;
-                for (const auto& r : uinfo.rw_ranges) {
-                    auto* ptr = reinterpret_cast<volatile int32_t*>(r.start);
-                    size_t count = (r.end - r.start) / 4;
-                    for (size_t i = 0; i < count; ++i, ++idx) {
-                        if (states[idx] == 1 && ptr[i] == 30) {
-                            states[idx] = 2;
-                            candidates.push_back({
-                                r.offset_base + (i * 4),
-                                &ptr[i],
-                                init_vals[idx],
-                                0,
-                                4096,
-                                0
-                            });
+                if (elapsed >= 3000 && !candidates.empty()) {
+                    for (size_t c = 0; c < candidates.size(); ++c) {
+                        bool is_adjacent = false;
+                        for (size_t o = 0; o < candidates.size(); ++o) {
+                            if (c == o) continue;
+                            uintptr_t diff = (candidates[c].offset > candidates[o].offset)
+                                                 ? (candidates[c].offset - candidates[o].offset)
+                                                 : (candidates[o].offset - candidates[c].offset);
+                            if (diff <= 8) {
+                                is_adjacent = true;
+                                break;
+                            }
                         }
-                    }
-                }
 
-                // Nilai & skor setiap kandidat
-                for (size_t c = 0; c < candidates.size(); ++c) {
-                    bool is_adjacent = false;
-                    for (size_t o = 0; o < candidates.size(); ++o) {
-                        if (c == o) continue;
-                        uintptr_t diff = (candidates[c].offset > candidates[o].offset)
-                                             ? (candidates[c].offset - candidates[o].offset)
-                                             : (candidates[o].offset - candidates[c].offset);
-                        if (diff <= 8) {
-                            is_adjacent = true;
-                            break;
-                        }
+                        int score = 0;
+                        if (!is_adjacent) score += 200;
+                        if (candidates[c].init_val == -1) score += 40;
+                        else if (candidates[c].init_val == 60) score += 30;
+                        candidates[c].score = score;
                     }
 
-                    analyze_xrefs(uinfo.exec_ranges,
-                                  reinterpret_cast<uintptr_t>(candidates[c].ptr),
-                                  candidates[c].xref_count,
-                                  candidates[c].min_func_bytes);
+                    std::sort(candidates.begin(), candidates.end(),
+                              [](const CandidateSlot& a, const CandidateSlot& b) {
+                                  if (a.score != b.score) return a.score > b.score;
+                                  return a.offset < b.offset;
+                              });
 
-                    int score = 0;
-                    if (!is_adjacent) score += 100;
-                    if (candidates[c].init_val == -1) score += 50;
-                    if (candidates[c].xref_count >= 1 && candidates[c].xref_count <= 6) score += 40;
-                    if (candidates[c].min_func_bytes <= 128) score += 60;
-                    else if (candidates[c].min_func_bytes <= 256) score += 30;
-                    candidates[c].score = score;
+                    write_log("INFO: Terkumpul %zu kandidat bersih:", candidates.size());
+                    for (size_t c = 0; c < candidates.size(); ++c) {
+                        write_log("  [%zu] +0x%zx (init=%d, score=%d)",
+                                  c, candidates[c].offset, candidates[c].init_val, candidates[c].score);
+                    }
+
+                    locked = true;
                 }
-
-                std::sort(candidates.begin(), candidates.end(),
-                          [](const CandidateSlot& a, const CandidateSlot& b) {
-                              return a.score > b.score;
-                          });
-
-                write_log("INFO: Ditemukan %zu kandidat saat masuk gameplay:", candidates.size());
-                for (size_t c = 0; c < candidates.size(); ++c) {
-                    write_log("  [%zu] +0x%zx (init=%d, xrefs=%d, minFunc=%zuB, score=%d)",
-                              c, candidates[c].offset, candidates[c].init_val,
-                              candidates[c].xref_count, candidates[c].min_func_bytes,
-                              candidates[c].score);
-                }
-
-                locked = true;
             }
         } else if (!candidates.empty()) {
             int manual = read_manual_slot_override();
@@ -402,7 +294,7 @@ static void memory_fps_worker() {
             }
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 }
 
@@ -428,7 +320,8 @@ public:
     void postAppSpecialize(const zygisk::AppSpecializeArgs* args) override {
         if (is_target) {
             remove("/sdcard/Android/data/com.HoYoverse.Planet/files/petit_fps.log");
-            write_log("[v1.9] Injeksi berhasil ke com.HoYoverse.Planet");
+            remove("/sdcard/Android/data/com.HoYoverse.Planet/files/fps_slot.txt");
+            write_log("[v2.0] Injeksi berhasil ke com.HoYoverse.Planet");
             std::thread(memory_fps_worker).detach();
         }
     }

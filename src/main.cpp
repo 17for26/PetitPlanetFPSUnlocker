@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdarg>
 #include <thread>
 #include <chrono>
 #include <elf.h>
@@ -11,12 +12,27 @@
 #include "And64InlineHook.hpp"
 
 #define LOG_TAG "PetitFPS"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+static void write_log(const char* fmt, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "%s", buf);
+
+    FILE* f = fopen("/sdcard/Android/data/com.HoYoverse.Planet/files/petit_fps.log", "a");
+    if (f) {
+        fprintf(f, "%s\n", buf);
+        fclose(f);
+    }
+}
 
 static constexpr int TARGET_FPS = 120;
 static constexpr uint64_t TARGET_SWAP_NS = 1000000000ULL / TARGET_FPS;
 
+struct ANativeWindow;
 using il2cpp_resolve_icall_t = void* (*)(const char* name);
 using eglSwapBuffers_t = unsigned int (*)(void* dpy, void* surface);
 
@@ -25,6 +41,8 @@ static void (*orig_set_vSyncCount)(int value) = nullptr;
 static void (*orig_set_renderFrameInterval)(int value) = nullptr;
 static void (*orig_set_captureDeltaTime)(float value) = nullptr;
 static void (*orig_SwappyGL_setSwapIntervalNS)(uint64_t swap_ns) = nullptr;
+static int32_t (*orig_ANativeWindow_setFrameRate)(ANativeWindow* win, float fps, int8_t compat) = nullptr;
+static int32_t (*orig_ANativeWindow_setFrameRateWithStrategy)(ANativeWindow* win, float fps, int8_t compat, int8_t strategy) = nullptr;
 static eglSwapBuffers_t orig_eglSwapBuffers = nullptr;
 
 static int frame_tick = 0;
@@ -137,6 +155,20 @@ static void hook_SwappyGL_setSwapIntervalNS(uint64_t swap_ns) {
     if (orig_SwappyGL_setSwapIntervalNS) orig_SwappyGL_setSwapIntervalNS(TARGET_SWAP_NS);
 }
 
+static int32_t hook_ANativeWindow_setFrameRate(ANativeWindow* win, float fps, int8_t compat) {
+    if (orig_ANativeWindow_setFrameRate) {
+        return orig_ANativeWindow_setFrameRate(win, static_cast<float>(TARGET_FPS), compat);
+    }
+    return 0;
+}
+
+static int32_t hook_ANativeWindow_setFrameRateWithStrategy(ANativeWindow* win, float fps, int8_t compat, int8_t strategy) {
+    if (orig_ANativeWindow_setFrameRateWithStrategy) {
+        return orig_ANativeWindow_setFrameRateWithStrategy(win, static_cast<float>(TARGET_FPS), compat, strategy);
+    }
+    return 0;
+}
+
 static unsigned int hook_eglSwapBuffers(void* dpy, void* surface) {
     if (++frame_tick >= 60) {
         frame_tick = 0;
@@ -149,8 +181,26 @@ static unsigned int hook_eglSwapBuffers(void* dpy, void* surface) {
 }
 
 static void install_hooks() {
-    il2cpp_resolve_icall_t resolve_icall = nullptr;
+    write_log("[v1.3] Thread install_hooks dimulai...");
 
+    void* nw_handle = dlopen("libnativewindow.so", RTLD_NOLOAD);
+    if (!nw_handle) nw_handle = dlopen("libandroid.so", RTLD_NOLOAD);
+    if (nw_handle) {
+        void* addr_nw_fps = dlsym(nw_handle, "ANativeWindow_setFrameRate");
+        if (addr_nw_fps) {
+            A64HookFunction(addr_nw_fps, reinterpret_cast<void*>(hook_ANativeWindow_setFrameRate),
+                            reinterpret_cast<void**>(&orig_ANativeWindow_setFrameRate));
+            write_log("OK: ANativeWindow_setFrameRate hooked");
+        }
+        void* addr_nw_strat = dlsym(nw_handle, "ANativeWindow_setFrameRateWithChangeStrategy");
+        if (addr_nw_strat) {
+            A64HookFunction(addr_nw_strat, reinterpret_cast<void*>(hook_ANativeWindow_setFrameRateWithStrategy),
+                            reinterpret_cast<void**>(&orig_ANativeWindow_setFrameRateWithStrategy));
+            write_log("OK: ANativeWindow_setFrameRateWithChangeStrategy hooked");
+        }
+    }
+
+    il2cpp_resolve_icall_t resolve_icall = nullptr;
     for (int i = 0; i < 200; ++i) {
         resolve_icall = reinterpret_cast<il2cpp_resolve_icall_t>(
             resolve_elf_symbol("libil2cpp.so", "il2cpp_resolve_icall")
@@ -160,7 +210,7 @@ static void install_hooks() {
     }
 
     if (resolve_icall) {
-        LOGI("OK: il2cpp_resolve_icall ditemukan di %p", resolve_icall);
+        write_log("OK: il2cpp_resolve_icall -> %p", resolve_icall);
 
         void* addr_fps = nullptr;
         for (int i = 0; i < 100; ++i) {
@@ -173,9 +223,9 @@ static void install_hooks() {
             A64HookFunction(addr_fps, reinterpret_cast<void*>(hook_set_targetFrameRate),
                             reinterpret_cast<void**>(&orig_set_targetFrameRate));
             if (orig_set_targetFrameRate) orig_set_targetFrameRate(TARGET_FPS);
-            LOGI("OK: set_targetFrameRate -> %d", TARGET_FPS);
+            write_log("OK: set_targetFrameRate -> %d", TARGET_FPS);
         } else {
-            LOGE("MISS: set_targetFrameRate");
+            write_log("MISS: set_targetFrameRate");
         }
 
         void* addr_vsync = resolve_icall("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)");
@@ -183,7 +233,7 @@ static void install_hooks() {
             A64HookFunction(addr_vsync, reinterpret_cast<void*>(hook_set_vSyncCount),
                             reinterpret_cast<void**>(&orig_set_vSyncCount));
             if (orig_set_vSyncCount) orig_set_vSyncCount(0);
-            LOGI("OK: set_vSyncCount -> 0");
+            write_log("OK: set_vSyncCount -> 0");
         }
 
         void* addr_odr = resolve_icall("UnityEngine.Rendering.OnDemandRendering::set_renderFrameInterval(System.Int32)");
@@ -191,7 +241,7 @@ static void install_hooks() {
             A64HookFunction(addr_odr, reinterpret_cast<void*>(hook_set_renderFrameInterval),
                             reinterpret_cast<void**>(&orig_set_renderFrameInterval));
             if (orig_set_renderFrameInterval) orig_set_renderFrameInterval(1);
-            LOGI("OK: set_renderFrameInterval -> 1");
+            write_log("OK: set_renderFrameInterval -> 1");
         }
 
         void* addr_cdt = resolve_icall("UnityEngine.Time::set_captureDeltaTime(System.Single)");
@@ -199,10 +249,10 @@ static void install_hooks() {
             A64HookFunction(addr_cdt, reinterpret_cast<void*>(hook_set_captureDeltaTime),
                             reinterpret_cast<void**>(&orig_set_captureDeltaTime));
             if (orig_set_captureDeltaTime) orig_set_captureDeltaTime(0.0f);
-            LOGI("OK: set_captureDeltaTime -> 0.0f");
+            write_log("OK: set_captureDeltaTime -> 0.0f");
         }
     } else {
-        LOGE("MISS: il2cpp_resolve_icall tidak ditemukan");
+        write_log("MISS: il2cpp_resolve_icall tidak ditemukan");
     }
 
     void* addr_swappy = resolve_elf_symbol("libunity.so", "SwappyGL_setSwapIntervalNS");
@@ -210,9 +260,9 @@ static void install_hooks() {
         A64HookFunction(addr_swappy, reinterpret_cast<void*>(hook_SwappyGL_setSwapIntervalNS),
                         reinterpret_cast<void**>(&orig_SwappyGL_setSwapIntervalNS));
         if (orig_SwappyGL_setSwapIntervalNS) orig_SwappyGL_setSwapIntervalNS(TARGET_SWAP_NS);
-        LOGI("OK: SwappyGL_setSwapIntervalNS -> %llu ns", (unsigned long long)TARGET_SWAP_NS);
+        write_log("OK: SwappyGL_setSwapIntervalNS -> %llu", (unsigned long long)TARGET_SWAP_NS);
     } else {
-        LOGE("MISS: SwappyGL_setSwapIntervalNS");
+        write_log("MISS: SwappyGL_setSwapIntervalNS");
     }
 
     void* egl_handle = dlopen("libEGL.so", RTLD_NOLOAD);
@@ -220,7 +270,7 @@ static void install_hooks() {
     if (addr_swap) {
         A64HookFunction(addr_swap, reinterpret_cast<void*>(hook_eglSwapBuffers),
                         reinterpret_cast<void**>(&orig_eglSwapBuffers));
-        LOGI("OK: eglSwapBuffers active");
+        write_log("OK: eglSwapBuffers active");
     }
 }
 
@@ -245,7 +295,8 @@ public:
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs* args) override {
         if (is_target) {
-            LOGI("Target com.HoYoverse.Planet terdeteksi, memasang hook v1.2...");
+            remove("/sdcard/Android/data/com.HoYoverse.Planet/files/petit_fps.log");
+            write_log("[v1.3] Injeksi berhasil ke com.HoYoverse.Planet");
             std::thread(install_hooks).detach();
         }
     }

@@ -4,7 +4,7 @@
 #include <dlfcn.h>
 #include <android/log.h>
 #include "zygisk.hpp"
-#include "dobby.h"
+#include "And64InlineHook.hpp"
 
 #define LOG_TAG "PetitFPS"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -58,15 +58,15 @@ static void install_hooks() {
 
     void* addr_fps = resolve_icall("UnityEngine.Application::set_targetFrameRate(System.Int32)");
     if (addr_fps) {
-        DobbyHook(addr_fps, reinterpret_cast<void*>(hook_set_targetFrameRate),
-                  reinterpret_cast<void**>(&orig_set_targetFrameRate));
+        A64HookFunction(addr_fps, reinterpret_cast<void*>(hook_set_targetFrameRate),
+                        reinterpret_cast<void**>(&orig_set_targetFrameRate));
         LOGI("Hook set_targetFrameRate aktif -> %d FPS", TARGET_FPS);
     }
 
     void* addr_vsync = resolve_icall("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)");
     if (addr_vsync) {
-        DobbyHook(addr_vsync, reinterpret_cast<void*>(hook_set_vSyncCount),
-                  reinterpret_cast<void**>(&orig_set_vSyncCount));
+        A64HookFunction(addr_vsync, reinterpret_cast<void*>(hook_set_vSyncCount),
+                        reinterpret_cast<void**>(&orig_set_vSyncCount));
         LOGI("Hook set_vSyncCount aktif -> 0");
     }
 }

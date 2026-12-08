@@ -3,10 +3,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
+#include <ctime>
 #include <thread>
 #include <chrono>
 #include <vector>
-#include <string>
+#include <utility>
 #include <elf.h>
 #include <dlfcn.h>
 #include <android/log.h>
@@ -32,34 +33,127 @@ static void write_log(const char* fmt, ...) {
 }
 
 static constexpr int TARGET_FPS = 120;
+static constexpr int64_t MIN_CAP_SLEEP_NS = 2000000LL;   // 2 ms
+static constexpr int64_t MAX_CAP_SLEEP_NS = 40000000LL;  // 40 ms
+static constexpr int64_t FAST_SLEEP_NS    = 100000LL;    // 0.1 ms
 
 struct ANativeWindow;
-using il2cpp_resolve_icall_t = void* (*)(const char* name);
-using eglSwapBuffers_t = unsigned int (*)(void* dpy, void* surface);
-using eglSwapInterval_t = unsigned int (*)(void* dpy, int interval);
+using PFN_vkVoidFunction = void (*)();
+using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction (*)(void* device, const char* pName);
+using PFN_vkQueuePresentKHR = int32_t (*)(void* queue, const void* pPresentInfo);
 
-static void (*orig_set_targetFrameRate)(int value) = nullptr;
-static void (*orig_set_vSyncCount)(int value) = nullptr;
-static void (*orig_set_renderFrameInterval)(int value) = nullptr;
+static int (*orig_clock_nanosleep)(clockid_t clock_id, int flags, const struct timespec* req, struct timespec* rem) = nullptr;
+static int (*orig_nanosleep)(const struct timespec* req, struct timespec* rem) = nullptr;
 static int32_t (*orig_ANativeWindow_setFrameRate)(ANativeWindow* win, float fps, int8_t compat) = nullptr;
 static int32_t (*orig_ANativeWindow_setFrameRateWithStrategy)(ANativeWindow* win, float fps, int8_t compat, int8_t strategy) = nullptr;
-static eglSwapBuffers_t orig_eglSwapBuffers = nullptr;
-static eglSwapInterval_t orig_eglSwapInterval = nullptr;
+static PFN_vkGetDeviceProcAddr orig_vkGetDeviceProcAddr = nullptr;
+static PFN_vkQueuePresentKHR orig_vkQueuePresentKHR = nullptr;
 
-static int frame_tick = 0;
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_unity_exec_ranges;
+static int sleep_log_count = 0;
+static int vk_frame_count = 0;
+static bool vk_present_logged = false;
 
-struct LoadedElf {
-    uintptr_t base_addr = 0;
-    uintptr_t load_bias = 0;
-    const char* soname = nullptr;
-    const char* strtab = nullptr;
-    const Elf64_Sym* symtab = nullptr;
-    size_t sym_count = 0;
-    std::vector<std::pair<uintptr_t, uintptr_t>> exec_ranges;
-    std::vector<std::pair<uintptr_t, uintptr_t>> read_ranges;
-};
+static inline bool is_from_unity(uintptr_t caller) {
+    for (const auto& r : g_unity_exec_ranges) {
+        if (caller >= r.first && caller < r.second) return true;
+    }
+    return false;
+}
 
-static bool find_loaded_elf(const char* target_soname, LoadedElf& out) {
+static int hook_clock_nanosleep(clockid_t clock_id, int flags, const struct timespec* req, struct timespec* rem) {
+    if (!orig_clock_nanosleep) return 0;
+
+    uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (req && is_from_unity(caller)) {
+        if (flags == TIMER_ABSTIME) {
+            struct timespec now{};
+            if (clock_gettime(clock_id, &now) == 0) {
+                int64_t diff_ns = (static_cast<int64_t>(req->tv_sec) - static_cast<int64_t>(now.tv_sec)) * 1000000000LL +
+                                  (static_cast<int64_t>(req->tv_nsec) - static_cast<int64_t>(now.tv_nsec));
+                if (diff_ns >= MIN_CAP_SLEEP_NS && diff_ns <= MAX_CAP_SLEEP_NS) {
+                    if (sleep_log_count < 5) {
+                        sleep_log_count++;
+                        write_log("HIT: clock_nanosleep ABS dipangkas (%lld ns -> 0.1ms)", (long long)diff_ns);
+                    }
+                    struct timespec fast_req = now;
+                    fast_req.tv_nsec += FAST_SLEEP_NS;
+                    if (fast_req.tv_nsec >= 1000000000L) {
+                        fast_req.tv_sec += 1;
+                        fast_req.tv_nsec -= 1000000000L;
+                    }
+                    return orig_clock_nanosleep(clock_id, flags, &fast_req, rem);
+                }
+            }
+        } else if (flags == 0) {
+            int64_t diff_ns = static_cast<int64_t>(req->tv_sec) * 1000000000LL + static_cast<int64_t>(req->tv_nsec);
+            if (diff_ns >= MIN_CAP_SLEEP_NS && diff_ns <= MAX_CAP_SLEEP_NS) {
+                if (sleep_log_count < 5) {
+                    sleep_log_count++;
+                    write_log("HIT: clock_nanosleep REL dipangkas (%lld ns -> 0.1ms)", (long long)diff_ns);
+                }
+                struct timespec fast_req{0, static_cast<long>(FAST_SLEEP_NS)};
+                return orig_clock_nanosleep(clock_id, flags, &fast_req, rem);
+            }
+        }
+    }
+
+    return orig_clock_nanosleep(clock_id, flags, req, rem);
+}
+
+static int hook_nanosleep(const struct timespec* req, struct timespec* rem) {
+    if (!orig_nanosleep) return 0;
+
+    uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (req && is_from_unity(caller)) {
+        int64_t diff_ns = static_cast<int64_t>(req->tv_sec) * 1000000000LL + static_cast<int64_t>(req->tv_nsec);
+        if (diff_ns >= MIN_CAP_SLEEP_NS && diff_ns <= MAX_CAP_SLEEP_NS) {
+            if (sleep_log_count < 5) {
+                sleep_log_count++;
+                write_log("HIT: nanosleep dipangkas (%lld ns -> 0.1ms)", (long long)diff_ns);
+            }
+            struct timespec fast_req{0, static_cast<long>(FAST_SLEEP_NS)};
+            return orig_nanosleep(&fast_req, rem);
+        }
+    }
+
+    return orig_nanosleep(req, rem);
+}
+
+static int32_t hook_vkQueuePresentKHR(void* queue, const void* pPresentInfo) {
+    if (!vk_present_logged) {
+        vk_present_logged = true;
+        write_log("HIT: vkQueuePresentKHR aktif merender frame Vulkan");
+    }
+    vk_frame_count++;
+    return orig_vkQueuePresentKHR ? orig_vkQueuePresentKHR(queue, pPresentInfo) : 0;
+}
+
+static PFN_vkVoidFunction hook_vkGetDeviceProcAddr(void* device, const char* pName) {
+    PFN_vkVoidFunction res = orig_vkGetDeviceProcAddr ? orig_vkGetDeviceProcAddr(device, pName) : nullptr;
+    if (res && pName && strcmp(pName, "vkQueuePresentKHR") == 0 && !orig_vkQueuePresentKHR) {
+        A64HookFunction(reinterpret_cast<void*>(res), reinterpret_cast<void*>(hook_vkQueuePresentKHR),
+                        reinterpret_cast<void**>(&orig_vkQueuePresentKHR));
+        write_log("OK: vkQueuePresentKHR hooked via vkGetDeviceProcAddr -> %p", res);
+    }
+    return res;
+}
+
+static int32_t hook_ANativeWindow_setFrameRate(ANativeWindow* win, float fps, int8_t compat) {
+    if (orig_ANativeWindow_setFrameRate) {
+        return orig_ANativeWindow_setFrameRate(win, static_cast<float>(TARGET_FPS), compat);
+    }
+    return 0;
+}
+
+static int32_t hook_ANativeWindow_setFrameRateWithStrategy(ANativeWindow* win, float fps, int8_t compat, int8_t strategy) {
+    if (orig_ANativeWindow_setFrameRateWithStrategy) {
+        return orig_ANativeWindow_setFrameRateWithStrategy(win, static_cast<float>(TARGET_FPS), compat, strategy);
+    }
+    return 0;
+}
+
+static bool find_loaded_elf_exec(const char* target_soname, uintptr_t& out_base, std::vector<std::pair<uintptr_t, uintptr_t>>& out_exec) {
     FILE* fp = fopen("/proc/self/maps", "r");
     if (!fp) return false;
 
@@ -100,71 +194,25 @@ static bool find_loaded_elf(const char* target_soname, LoadedElf& out) {
 
         const auto* dyn = reinterpret_cast<const Elf64_Dyn*>(load_bias + dyn_phdr->p_vaddr);
         const char* strtab = nullptr;
-        const Elf64_Sym* symtab = nullptr;
-        const uint32_t* sysv_hash = nullptr;
-        const uint32_t* gnu_hash = nullptr;
         uintptr_t soname_off = 0;
         bool has_soname = false;
 
         for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
             uintptr_t ptr = (d->d_un.d_ptr >= load_bias) ? d->d_un.d_ptr : (load_bias + d->d_un.d_ptr);
-            switch (d->d_tag) {
-                case DT_STRTAB:   strtab = reinterpret_cast<const char*>(ptr); break;
-                case DT_SYMTAB:   symtab = reinterpret_cast<const Elf64_Sym*>(ptr); break;
-                case DT_HASH:     sysv_hash = reinterpret_cast<const uint32_t*>(ptr); break;
-                case DT_GNU_HASH: gnu_hash = reinterpret_cast<const uint32_t*>(ptr); break;
-                case DT_SONAME:   soname_off = d->d_un.d_val; has_soname = true; break;
-            }
+            if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char*>(ptr);
+            else if (d->d_tag == DT_SONAME) { soname_off = d->d_un.d_val; has_soname = true; }
         }
 
-        if (!strtab || !symtab || !has_soname) continue;
-        const char* soname = strtab + soname_off;
-        if (strcmp(soname, target_soname) != 0) continue;
+        if (!strtab || !has_soname) continue;
+        if (strcmp(strtab + soname_off, target_soname) != 0) continue;
 
-        size_t sym_count = 0;
-        if (sysv_hash) {
-            sym_count = sysv_hash[1];
-        } else if (gnu_hash) {
-            uint32_t nbuckets = gnu_hash[0];
-            uint32_t symoffset = gnu_hash[1];
-            uint32_t bloom_size = gnu_hash[2];
-            const uint64_t* bloom = reinterpret_cast<const uint64_t*>(gnu_hash + 4);
-            const uint32_t* buckets = reinterpret_cast<const uint32_t*>(bloom + bloom_size);
-            const uint32_t* chains = buckets + nbuckets;
-            uint32_t max_sym = 0;
-            for (uint32_t i = 0; i < nbuckets; ++i) {
-                if (buckets[i] > max_sym) max_sym = buckets[i];
-            }
-            if (max_sym >= symoffset) {
-                while ((chains[max_sym - symoffset] & 1) == 0) {
-                    max_sym++;
-                }
-                sym_count = max_sym + 1;
-            }
-        }
-
-        out.base_addr = start;
-        out.load_bias = load_bias;
-        out.soname = soname;
-        out.strtab = strtab;
-        out.symtab = symtab;
-        out.sym_count = sym_count;
-        out.exec_ranges.clear();
-        out.read_ranges.clear();
-
+        out_base = start;
+        out_exec.clear();
         for (int i = 0; i < ehdr->e_phnum; ++i) {
-            if (phdrs[i].p_type == PT_LOAD) {
-                uintptr_t seg_start = load_bias + phdrs[i].p_vaddr;
-                uintptr_t seg_end = seg_start + phdrs[i].p_memsz;
-                if (phdrs[i].p_flags & PF_R) {
-                    out.read_ranges.emplace_back(seg_start, seg_end);
-                }
-                if (phdrs[i].p_flags & PF_X) {
-                    out.exec_ranges.emplace_back(seg_start, seg_end);
-                }
+            if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_X)) {
+                out_exec.emplace_back(load_bias + phdrs[i].p_vaddr, load_bias + phdrs[i].p_vaddr + phdrs[i].p_memsz);
             }
         }
-
         fclose(fp);
         return true;
     }
@@ -173,188 +221,8 @@ static bool find_loaded_elf(const char* target_soname, LoadedElf& out) {
     return false;
 }
 
-static bool check_maps_contains(const char* needle) {
-    FILE* fp = fopen("/proc/self/maps", "r");
-    if (!fp) return false;
-    char line[512];
-    bool found = false;
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, needle)) {
-            found = true;
-            break;
-        }
-    }
-    fclose(fp);
-    return found;
-}
-
-static void* find_elf_export(const LoadedElf& elf, const char* name) {
-    if (!elf.symtab || !elf.strtab) return nullptr;
-    for (size_t i = 1; i < elf.sym_count; ++i) {
-        if (elf.symtab[i].st_value != 0 &&
-            strcmp(elf.strtab + elf.symtab[i].st_name, name) == 0) {
-            return reinterpret_cast<void*>(elf.load_bias + elf.symtab[i].st_value);
-        }
-    }
-    return nullptr;
-}
-
-static bool is_read_addr(const LoadedElf& elf, uintptr_t addr) {
-    for (const auto& r : elf.read_ranges) {
-        if (addr >= r.first && addr + 64 <= r.second) return true;
-    }
-    return false;
-}
-
-static bool is_exec_addr(const LoadedElf& elf, uintptr_t addr) {
-    for (const auto& r : elf.exec_ranges) {
-        if (addr >= r.first && addr < r.second) return true;
-    }
-    return false;
-}
-
-static bool is_icall_name_ptr(const LoadedElf& elf, uintptr_t ptr) {
-    if (!is_read_addr(elf, ptr)) return false;
-    const char* s = reinterpret_cast<const char*>(ptr);
-    for (int i = 0; i < 120; ++i) {
-        char c = s[i];
-        if (c == '\0') return i > 5 && strstr(s, "::") != nullptr;
-        if (c < 0x20 || c > 0x7E) return false;
-    }
-    return false;
-}
-
-static void* find_unity_icall_via_table(const LoadedElf& unity_elf, const char* icall_prefix, bool log_debug) {
-    size_t sig_len = strlen(icall_prefix);
-    std::vector<uintptr_t> str_addrs;
-
-    for (const auto& range : unity_elf.read_ranges) {
-        if (range.second <= range.first + sig_len + 1) continue;
-        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(range.first);
-        size_t len = range.second - range.first - sig_len - 1;
-        for (size_t i = 1; i < len; ++i) {
-            if (ptr[i - 1] == '\0' && memcmp(ptr + i, icall_prefix, sig_len) == 0) {
-                char next_ch = static_cast<char>(ptr[i + sig_len]);
-                if (next_ch == '\0' || next_ch == '(') {
-                    str_addrs.push_back(range.first + i);
-                }
-            }
-        }
-    }
-
-    if (log_debug) {
-        write_log("DBG: %s str_hits=%zu", icall_prefix, str_addrs.size());
-    }
-    if (str_addrs.empty()) return nullptr;
-
-    for (const auto& range : unity_elf.read_ranges) {
-        uintptr_t scan_start = (range.first + 7) & ~7ULL;
-        uintptr_t scan_end = range.second & ~7ULL;
-        for (uintptr_t addr = scan_start; addr < scan_end; addr += 8) {
-            uintptr_t val = *reinterpret_cast<const uintptr_t*>(addr);
-            bool hit = false;
-            for (uintptr_t s : str_addrs) {
-                if (val == s) {
-                    hit = true;
-                    break;
-                }
-            }
-            if (!hit) continue;
-
-            uintptr_t names_start = addr;
-            while (names_start - 8 >= scan_start &&
-                   is_icall_name_ptr(unity_elf, *reinterpret_cast<const uintptr_t*>(names_start - 8))) {
-                names_start -= 8;
-            }
-
-            uintptr_t names_end = addr + 8;
-            while (names_end + 8 <= scan_end &&
-                   is_icall_name_ptr(unity_elf, *reinterpret_cast<const uintptr_t*>(names_end))) {
-                names_end += 8;
-            }
-
-            size_t table_len = (names_end - names_start) / 8;
-            size_t target_idx = (addr - names_start) / 8;
-
-            if (log_debug) {
-                write_log("DBG: table_len=%zu idx=%zu at 0x%lx", table_len, target_idx, names_start);
-            }
-            if (table_len < 20) continue;
-
-            const uintptr_t* candidate_bases[] = {
-                reinterpret_cast<const uintptr_t*>(names_end),
-                reinterpret_cast<const uintptr_t*>(names_end + 8),
-                reinterpret_cast<const uintptr_t*>(names_start - table_len * 8),
-                reinterpret_cast<const uintptr_t*>(names_start - table_len * 8 - 8)
-            };
-
-            for (const uintptr_t* funcs : candidate_bases) {
-                uintptr_t f_start = reinterpret_cast<uintptr_t>(funcs);
-                uintptr_t f_end = f_start + table_len * 8;
-                if (f_start < scan_start || f_end > scan_end) continue;
-
-                size_t valid_exec = 0;
-                size_t check_n = (table_len < 32) ? table_len : 32;
-                for (size_t k = 0; k < check_n; ++k) {
-                    if (is_exec_addr(unity_elf, funcs[k])) valid_exec++;
-                }
-
-                if (valid_exec >= (check_n * 3) / 4 && is_exec_addr(unity_elf, funcs[target_idx])) {
-                    return reinterpret_cast<void*>(funcs[target_idx]);
-                }
-            }
-        }
-    }
-
-    return nullptr;
-}
-
-static void hook_set_targetFrameRate(int value) {
-    if (orig_set_targetFrameRate) orig_set_targetFrameRate(TARGET_FPS);
-}
-
-static void hook_set_vSyncCount(int value) {
-    if (orig_set_vSyncCount) orig_set_vSyncCount(0);
-}
-
-static void hook_set_renderFrameInterval(int value) {
-    if (orig_set_renderFrameInterval) orig_set_renderFrameInterval(1);
-}
-
-static int32_t hook_ANativeWindow_setFrameRate(ANativeWindow* win, float fps, int8_t compat) {
-    if (orig_ANativeWindow_setFrameRate) {
-        return orig_ANativeWindow_setFrameRate(win, static_cast<float>(TARGET_FPS), compat);
-    }
-    return 0;
-}
-
-static int32_t hook_ANativeWindow_setFrameRateWithStrategy(ANativeWindow* win, float fps, int8_t compat, int8_t strategy) {
-    if (orig_ANativeWindow_setFrameRateWithStrategy) {
-        return orig_ANativeWindow_setFrameRateWithStrategy(win, static_cast<float>(TARGET_FPS), compat, strategy);
-    }
-    return 0;
-}
-
-static unsigned int hook_eglSwapInterval(void* dpy, int interval) {
-    if (orig_eglSwapInterval) {
-        return orig_eglSwapInterval(dpy, 1);
-    }
-    return 1;
-}
-
-static unsigned int hook_eglSwapBuffers(void* dpy, void* surface) {
-    if (++frame_tick >= 60) {
-        frame_tick = 0;
-        if (orig_eglSwapInterval) orig_eglSwapInterval(dpy, 1);
-        if (orig_set_targetFrameRate) orig_set_targetFrameRate(TARGET_FPS);
-        if (orig_set_vSyncCount) orig_set_vSyncCount(0);
-        if (orig_set_renderFrameInterval) orig_set_renderFrameInterval(1);
-    }
-    return orig_eglSwapBuffers(dpy, surface);
-}
-
 static void install_hooks() {
-    write_log("[v1.6] Thread install_hooks dimulai...");
+    write_log("[v1.7] Thread install_hooks dimulai...");
 
     void* nw_handle = dlopen("libnativewindow.so", RTLD_NOLOAD);
     if (!nw_handle) nw_handle = dlopen("libandroid.so", RTLD_NOLOAD);
@@ -373,101 +241,55 @@ static void install_hooks() {
         }
     }
 
-    void* egl_handle = dlopen("libEGL.so", RTLD_NOLOAD);
-    if (egl_handle) {
-        void* addr_interval = dlsym(egl_handle, "eglSwapInterval");
-        if (addr_interval) {
-            A64HookFunction(addr_interval, reinterpret_cast<void*>(hook_eglSwapInterval),
-                            reinterpret_cast<void**>(&orig_eglSwapInterval));
-            write_log("OK: eglSwapInterval hooked");
-        }
-        void* addr_swap = dlsym(egl_handle, "eglSwapBuffers");
-        if (addr_swap) {
-            A64HookFunction(addr_swap, reinterpret_cast<void*>(hook_eglSwapBuffers),
-                            reinterpret_cast<void**>(&orig_eglSwapBuffers));
-            write_log("OK: eglSwapBuffers active");
-        }
-    }
-
-    LoadedElf unity_elf;
-    bool found_unity = false;
+    uintptr_t unity_base = 0;
+    std::vector<std::pair<uintptr_t, uintptr_t>> unity_exec;
     for (int i = 0; i < 200; ++i) {
-        if (find_loaded_elf("libunity.so", unity_elf)) {
-            found_unity = true;
+        if (find_loaded_elf_exec("libunity.so", unity_base, unity_exec)) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    write_log("GFX: libvulkan.so=%s", check_maps_contains("libvulkan.so") ? "YES" : "NO");
+    if (!unity_exec.empty()) {
+        g_unity_exec_ranges = unity_exec;
+        write_log("OK: libunity.so exec range 0x%lx - 0x%lx", unity_exec[0].first, unity_exec[0].second);
 
-    void* addr_fps = nullptr;
-    void* addr_vsync = nullptr;
-    void* addr_odr = nullptr;
-
-    LoadedElf il2cpp_elf;
-    if (find_loaded_elf("libil2cpp.so", il2cpp_elf)) {
-        write_log("OK: libil2cpp.so di 0x%lx (syms: %zu)", il2cpp_elf.base_addr, il2cpp_elf.sym_count);
-        auto resolve_icall = reinterpret_cast<il2cpp_resolve_icall_t>(
-            find_elf_export(il2cpp_elf, "il2cpp_resolve_icall")
-        );
-        if (resolve_icall) {
-            write_log("OK: il2cpp_resolve_icall -> %p", resolve_icall);
-            for (int i = 0; i < 100; ++i) {
-                addr_fps = resolve_icall("UnityEngine.Application::set_targetFrameRate(System.Int32)");
-                if (addr_fps) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        void* libc_handle = dlopen("libc.so", RTLD_NOLOAD);
+        if (libc_handle) {
+            void* addr_cns = dlsym(libc_handle, "clock_nanosleep");
+            if (addr_cns) {
+                A64HookFunction(addr_cns, reinterpret_cast<void*>(hook_clock_nanosleep),
+                                reinterpret_cast<void**>(&orig_clock_nanosleep));
+                write_log("OK: clock_nanosleep hooked");
             }
-            addr_vsync = resolve_icall("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)");
-            addr_odr = resolve_icall("UnityEngine.Rendering.OnDemandRendering::set_renderFrameInterval(System.Int32)");
-        } else {
-            write_log("INFO: il2cpp_resolve_icall tidak diekspor, beralih ke scan tabel libunity.so");
+            void* addr_ns = dlsym(libc_handle, "nanosleep");
+            if (addr_ns) {
+                A64HookFunction(addr_ns, reinterpret_cast<void*>(hook_nanosleep),
+                                reinterpret_cast<void**>(&orig_nanosleep));
+                write_log("OK: nanosleep hooked");
+            }
         }
-    }
-
-    if (found_unity) {
-        write_log("OK: libunity.so di 0x%lx", unity_elf.base_addr);
-        if (!addr_fps) {
-            addr_fps = find_unity_icall_via_table(unity_elf, "UnityEngine.Application::set_targetFrameRate", true);
-        }
-        if (!addr_vsync) {
-            addr_vsync = find_unity_icall_via_table(unity_elf, "UnityEngine.QualitySettings::set_vSyncCount", false);
-        }
-        if (!addr_odr) {
-            addr_odr = find_unity_icall_via_table(unity_elf, "UnityEngine.Rendering.OnDemandRendering::set_renderFrameInterval", false);
-        }
-    }
-
-    if (addr_fps) {
-        A64HookFunction(addr_fps, reinterpret_cast<void*>(hook_set_targetFrameRate),
-                        reinterpret_cast<void**>(&orig_set_targetFrameRate));
-        if (orig_set_targetFrameRate) orig_set_targetFrameRate(TARGET_FPS);
-        write_log("OK: set_targetFrameRate -> %p", addr_fps);
     } else {
-        write_log("MISS: set_targetFrameRate");
+        write_log("MISS: libunity.so exec range tidak ditemukan");
     }
 
-    if (addr_vsync) {
-        A64HookFunction(addr_vsync, reinterpret_cast<void*>(hook_set_vSyncCount),
-                        reinterpret_cast<void**>(&orig_set_vSyncCount));
-        if (orig_set_vSyncCount) orig_set_vSyncCount(0);
-        write_log("OK: set_vSyncCount -> %p", addr_vsync);
-    }
-
-    if (addr_odr) {
-        A64HookFunction(addr_odr, reinterpret_cast<void*>(hook_set_renderFrameInterval),
-                        reinterpret_cast<void**>(&orig_set_renderFrameInterval));
-        if (orig_set_renderFrameInterval) orig_set_renderFrameInterval(1);
-        write_log("OK: set_renderFrameInterval -> %p", addr_odr);
-    } else {
-        write_log("MISS: set_renderFrameInterval");
-    }
-
-    if (orig_set_targetFrameRate) {
-        for (int i = 0; i < 15; ++i) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            orig_set_targetFrameRate(TARGET_FPS);
+    void* vk_handle = dlopen("libvulkan.so", RTLD_NOLOAD);
+    if (!vk_handle) vk_handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (vk_handle) {
+        void* addr_vk_present = dlsym(vk_handle, "vkQueuePresentKHR");
+        if (addr_vk_present) {
+            A64HookFunction(addr_vk_present, reinterpret_cast<void*>(hook_vkQueuePresentKHR),
+                            reinterpret_cast<void**>(&orig_vkQueuePresentKHR));
+            write_log("OK: vkQueuePresentKHR hooked -> %p", addr_vk_present);
         }
+        void* addr_vk_gdpa = dlsym(vk_handle, "vkGetDeviceProcAddr");
+        if (addr_vk_gdpa) {
+            A64HookFunction(addr_vk_gdpa, reinterpret_cast<void*>(hook_vkGetDeviceProcAddr),
+                            reinterpret_cast<void**>(&orig_vkGetDeviceProcAddr));
+            write_log("OK: vkGetDeviceProcAddr hooked -> %p", addr_vk_gdpa);
+        }
+    } else {
+        write_log("MISS: libvulkan.so tidak terbuka");
     }
 }
 
@@ -493,7 +315,7 @@ public:
     void postAppSpecialize(const zygisk::AppSpecializeArgs* args) override {
         if (is_target) {
             remove("/sdcard/Android/data/com.HoYoverse.Planet/files/petit_fps.log");
-            write_log("[v1.6] Injeksi berhasil ke com.HoYoverse.Planet");
+            write_log("[v1.7] Injeksi berhasil ke com.HoYoverse.Planet");
             std::thread(install_hooks).detach();
         }
     }

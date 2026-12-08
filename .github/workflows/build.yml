@@ -14,8 +14,8 @@ jobs:
       - name: Download Zygisk Header & Dobby
         run: |
           mkdir -p include
-          curl -sL https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/master/module/jni/zygisk.hpp -o include/zygisk.hpp
-          git clone --depth 1 https://github.com/jmpews/Dobby.git
+          curl -fSL https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/master/module/jni/zygisk.hpp -o include/zygisk.hpp
+          git clone --depth 1 https://github.com/chiteroman/Dobby.git
 
       - name: Compile Native Library
         run: |
@@ -23,6 +23,7 @@ jobs:
           mkdir -p build && cd build
           cmake .. \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DANDROID_STL=c++_static \
@@ -33,14 +34,7 @@ jobs:
         run: |
           mkdir -p out/zygisk
           cp build/arm64-v8a.so out/zygisk/arm64-v8a.so
-          cat << 'EOF' > out/module.prop
-          id=petit_planet_fps_unlocker
-          name=Petit Planet FPS Unlocker
-          version=v1.0
-          versionCode=1
-          author=Custom
-          description=Unlock 30 FPS cap in com.HoYoverse.Planet
-          EOF
+          printf "id=petit_planet_fps_unlocker\nname=Petit Planet FPS Unlocker\nversion=v1.0\nversionCode=1\nauthor=Custom\ndescription=Unlock 30 FPS cap in com.HoYoverse.Planet\n" > out/module.prop
           cd out && zip -r9 ../PetitPlanetFPSUnlocker.zip module.prop zygisk/
 
       - name: Upload Module Artifact

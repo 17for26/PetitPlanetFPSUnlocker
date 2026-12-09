@@ -11,6 +11,15 @@
 static constexpr int32_t TARGET_FPS = 90;
 static constexpr uintptr_t TARGET_OFFSET = 0x19a2fd0;
 
+struct RawMap {
+    uintptr_t start;
+    uintptr_t end;
+    char perms[8];
+    uintptr_t offset;
+    int inode;
+    char path[256];
+};
+
 struct MemRange {
     uintptr_t start;
     uintptr_t end;
@@ -21,18 +30,19 @@ struct UnityMemoryInfo {
     std::vector<MemRange> rw_ranges;
 };
 
+static bool is_mapped_readable(const std::vector<RawMap>& maps, uintptr_t addr, size_t len) {
+    if (addr == 0 || addr + len < addr) return false;
+    for (const auto& m : maps) {
+        if (m.perms[0] == 'r' && addr >= m.start && (addr + len) <= m.end) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool inspect_unity_memory(UnityMemoryInfo& out) {
     FILE* fp = fopen("/proc/self/maps", "r");
     if (!fp) return false;
-
-    struct RawMap {
-        uintptr_t start;
-        uintptr_t end;
-        char perms[8];
-        uintptr_t offset;
-        int inode;
-        char path[256];
-    };
 
     std::vector<RawMap> maps;
     char line[512];
@@ -62,8 +72,11 @@ static bool inspect_unity_memory(UnityMemoryInfo& out) {
             continue;
         }
 
-        if (ehdr->e_phoff + ehdr->e_phnum * sizeof(Elf64_Phdr) > (m.end - m.start)) continue;
-        const auto* phdrs = reinterpret_cast<const Elf64_Phdr*>(m.start + ehdr->e_phoff);
+        uintptr_t phdr_addr = m.start + ehdr->e_phoff;
+        size_t phdr_bytes = ehdr->e_phnum * sizeof(Elf64_Phdr);
+        if (!is_mapped_readable(maps, phdr_addr, phdr_bytes)) continue;
+
+        const auto* phdrs = reinterpret_cast<const Elf64_Phdr*>(phdr_addr);
 
         uintptr_t bias = 0;
         bool has_bias = false;
@@ -79,19 +92,32 @@ static bool inspect_unity_memory(UnityMemoryInfo& out) {
         }
         if (!has_bias || !dyn_phdr) continue;
 
-        const auto* dyn = reinterpret_cast<const Elf64_Dyn*>(bias + dyn_phdr->p_vaddr);
-        const char* strtab = nullptr;
+        uintptr_t dyn_addr = bias + dyn_phdr->p_vaddr;
+        if (!is_mapped_readable(maps, dyn_addr, sizeof(Elf64_Dyn))) continue;
+
+        const auto* dyn = reinterpret_cast<const Elf64_Dyn*>(dyn_addr);
+        uintptr_t strtab_addr = 0;
         uintptr_t soname_off = 0;
         bool has_soname = false;
 
-        for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
-            uintptr_t ptr = (d->d_un.d_ptr >= bias) ? d->d_un.d_ptr : (bias + d->d_un.d_ptr);
-            if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char*>(ptr);
-            else if (d->d_tag == DT_SONAME) { soname_off = d->d_un.d_val; has_soname = true; }
+        for (size_t idx = 0; idx < 128; ++idx) {
+            if (!is_mapped_readable(maps, dyn_addr + idx * sizeof(Elf64_Dyn), sizeof(Elf64_Dyn))) {
+                strtab_addr = 0;
+                break;
+            }
+            const Elf64_Dyn& d = dyn[idx];
+            if (d.d_tag == DT_NULL) break;
+
+            uintptr_t ptr = (d.d_un.d_ptr >= bias) ? d.d_un.d_ptr : (bias + d.d_un.d_ptr);
+            if (d.d_tag == DT_STRTAB) strtab_addr = ptr;
+            else if (d.d_tag == DT_SONAME) { soname_off = d.d_un.d_val; has_soname = true; }
         }
 
-        if (!strtab || !has_soname) continue;
-        if (strcmp(strtab + soname_off, "libunity.so") != 0) continue;
+        if (!strtab_addr || !has_soname) continue;
+        if (!is_mapped_readable(maps, strtab_addr + soname_off, 16)) continue;
+
+        const char* soname = reinterpret_cast<const char*>(strtab_addr + soname_off);
+        if (strcmp(soname, "libunity.so") != 0) continue;
 
         unity_base = m.start;
         load_bias = bias;
@@ -138,10 +164,13 @@ static volatile int32_t* get_safe_unity_ptr(const UnityMemoryInfo& uinfo, uintpt
 }
 
 static void memory_fps_worker() {
+    // Tunggu linker64 & Pairip selesai memetakan seluruh segmen library saat startup
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+
     UnityMemoryInfo uinfo;
     for (int i = 0; i < 200; ++i) {
         if (inspect_unity_memory(uinfo)) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
     if (uinfo.rw_ranges.empty()) return;

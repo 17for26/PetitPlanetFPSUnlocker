@@ -3,111 +3,158 @@
 #include <cstdio>
 #include <thread>
 #include <chrono>
+#include <vector>
+#include <algorithm>
 #include <elf.h>
 #include "zygisk.hpp"
 
 static constexpr int32_t TARGET_FPS = 90;
-static constexpr uintptr_t TARGET_FPS_OFFSET = 0x19a2fd0;
+static constexpr uintptr_t TARGET_OFFSET = 0x19a2fd0;
 
-static volatile int32_t* find_target_fps_ptr() {
-    FILE* fp = fopen("/proc/self/maps", "r");
-    if (!fp) return nullptr;
+struct MemRange {
+    uintptr_t start;
+    uintptr_t end;
+};
 
+struct UnityMemoryInfo {
     uintptr_t unity_base = 0;
-    uintptr_t rw_start = 0;
-    uintptr_t rw_end = 0;
+    std::vector<MemRange> rw_ranges;
+};
 
+static bool inspect_unity_memory(UnityMemoryInfo& out) {
+    FILE* fp = fopen("/proc/self/maps", "r");
+    if (!fp) return false;
+
+    struct RawMap {
+        uintptr_t start;
+        uintptr_t end;
+        char perms[8];
+        uintptr_t offset;
+        int inode;
+        char path[256];
+    };
+
+    std::vector<RawMap> maps;
     char line[512];
     while (fgets(line, sizeof(line), fp)) {
-        uintptr_t start = 0, end = 0, offset = 0;
-        char perms[8] = {0}, path[256] = {0};
-        int inode = 0;
-
+        RawMap m{};
         int n = sscanf(line, "%lx-%lx %7s %lx %*s %d %255s",
-                       &start, &end, perms, &offset, &inode, path);
-        if (n < 5) continue;
+                       &m.start, &m.end, m.perms, &m.offset, &m.inode, m.path);
+        if (n >= 5) {
+            maps.push_back(m);
+        }
+    }
+    fclose(fp);
 
-        if (!unity_base) {
-            if (inode == 0 || perms[0] != 'r' || perms[3] != 'p') continue;
-            if (n >= 6 && !strstr(path, ".so") && !strstr(path, ".apk")) continue;
-            if ((end - start) < sizeof(Elf64_Ehdr)) continue;
+    uintptr_t unity_base = 0;
+    uintptr_t load_bias = 0;
+    std::vector<std::pair<uintptr_t, uintptr_t>> elf_rw_segs;
 
-            const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(start);
-            if (ehdr->e_ident[0] != 0x7f || ehdr->e_ident[1] != 'E' ||
-                ehdr->e_ident[2] != 'L'  || ehdr->e_ident[3] != 'F' ||
-                ehdr->e_ident[4] != ELFCLASS64) {
-                continue;
+    for (const auto& m : maps) {
+        if (m.inode == 0 || m.perms[0] != 'r' || m.perms[3] != 'p') continue;
+        if (m.path[0] != '\0' && !strstr(m.path, ".so") && !strstr(m.path, ".apk")) continue;
+        if ((m.end - m.start) < sizeof(Elf64_Ehdr)) continue;
+
+        const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(m.start);
+        if (ehdr->e_ident[0] != 0x7f || ehdr->e_ident[1] != 'E' ||
+            ehdr->e_ident[2] != 'L'  || ehdr->e_ident[3] != 'F' ||
+            ehdr->e_ident[4] != ELFCLASS64) {
+            continue;
+        }
+
+        if (ehdr->e_phoff + ehdr->e_phnum * sizeof(Elf64_Phdr) > (m.end - m.start)) continue;
+        const auto* phdrs = reinterpret_cast<const Elf64_Phdr*>(m.start + ehdr->e_phoff);
+
+        uintptr_t bias = 0;
+        bool has_bias = false;
+        const Elf64_Phdr* dyn_phdr = nullptr;
+
+        for (int i = 0; i < ehdr->e_phnum; ++i) {
+            if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_offset == 0) {
+                bias = m.start - phdrs[i].p_vaddr;
+                has_bias = true;
+            } else if (phdrs[i].p_type == PT_DYNAMIC) {
+                dyn_phdr = &phdrs[i];
             }
+        }
+        if (!has_bias || !dyn_phdr) continue;
 
-            if (ehdr->e_phoff + ehdr->e_phnum * sizeof(Elf64_Phdr) > (end - start)) continue;
-            const auto* phdrs = reinterpret_cast<const Elf64_Phdr*>(start + ehdr->e_phoff);
+        const auto* dyn = reinterpret_cast<const Elf64_Dyn*>(bias + dyn_phdr->p_vaddr);
+        const char* strtab = nullptr;
+        uintptr_t soname_off = 0;
+        bool has_soname = false;
 
-            uintptr_t bias = 0;
-            bool has_bias = false;
-            const Elf64_Phdr* dyn_phdr = nullptr;
+        for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+            uintptr_t ptr = (d->d_un.d_ptr >= bias) ? d->d_un.d_ptr : (bias + d->d_un.d_ptr);
+            if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char*>(ptr);
+            else if (d->d_tag == DT_SONAME) { soname_off = d->d_un.d_val; has_soname = true; }
+        }
 
-            for (int i = 0; i < ehdr->e_phnum; ++i) {
-                if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_offset == 0) {
-                    bias = start - phdrs[i].p_vaddr;
-                    has_bias = true;
-                } else if (phdrs[i].p_type == PT_DYNAMIC) {
-                    dyn_phdr = &phdrs[i];
+        if (!strtab || !has_soname) continue;
+        if (strcmp(strtab + soname_off, "libunity.so") != 0) continue;
+
+        unity_base = m.start;
+        load_bias = bias;
+        for (int i = 0; i < ehdr->e_phnum; ++i) {
+            if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_W)) {
+                uintptr_t s = load_bias + phdrs[i].p_vaddr;
+                uintptr_t e = s + phdrs[i].p_memsz;
+                elf_rw_segs.emplace_back(s, e);
+            }
+        }
+        break;
+    }
+
+    if (!unity_base || elf_rw_segs.empty()) return false;
+
+    out.unity_base = unity_base;
+    out.rw_ranges.clear();
+
+    for (const auto& seg : elf_rw_segs) {
+        for (const auto& m : maps) {
+            if (m.perms[0] == 'r' && m.perms[1] == 'w' && m.perms[3] == 'p') {
+                uintptr_t s = std::max(seg.first, m.start);
+                uintptr_t e = std::min(seg.second, m.end);
+                s = (s + 3) & ~3ULL;
+                e = e & ~3ULL;
+                if (e > s) {
+                    out.rw_ranges.push_back({s, e});
                 }
-            }
-            if (!has_bias || !dyn_phdr) continue;
-
-            const auto* dyn = reinterpret_cast<const Elf64_Dyn*>(bias + dyn_phdr->p_vaddr);
-            const char* strtab = nullptr;
-            uintptr_t soname_off = 0;
-            bool has_soname = false;
-
-            for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
-                uintptr_t ptr = (d->d_un.d_ptr >= bias) ? d->d_un.d_ptr : (bias + d->d_un.d_ptr);
-                if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char*>(ptr);
-                else if (d->d_tag == DT_SONAME) { soname_off = d->d_un.d_val; has_soname = true; }
-            }
-
-            if (!strtab || !has_soname) continue;
-            if (strcmp(strtab + soname_off, "libunity.so") != 0) continue;
-
-            unity_base = start;
-            for (int i = 0; i < ehdr->e_phnum; ++i) {
-                if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_W)) {
-                    rw_start = bias + phdrs[i].p_vaddr;
-                    rw_end = rw_start + phdrs[i].p_memsz;
-                    break;
-                }
-            }
-        } else if (perms[0] == 'r' && perms[1] == 'w' && perms[3] == 'p') {
-            uintptr_t target = unity_base + TARGET_FPS_OFFSET;
-            if (target >= start && (target + 4) <= end &&
-                target >= rw_start && (target + 4) <= rw_end) {
-                fclose(fp);
-                return reinterpret_cast<volatile int32_t*>(target);
             }
         }
     }
 
-    fclose(fp);
+    return !out.rw_ranges.empty();
+}
+
+static volatile int32_t* get_safe_unity_ptr(const UnityMemoryInfo& uinfo, uintptr_t off) {
+    uintptr_t target = uinfo.unity_base + off;
+    for (const auto& r : uinfo.rw_ranges) {
+        if (target >= r.start && (target + 4) <= r.end) {
+            return reinterpret_cast<volatile int32_t*>(target);
+        }
+    }
     return nullptr;
 }
 
-static void fps_lock_worker() {
-    volatile int32_t* fps_ptr = nullptr;
+static void memory_fps_worker() {
+    UnityMemoryInfo uinfo;
     for (int i = 0; i < 200; ++i) {
-        fps_ptr = find_target_fps_ptr();
-        if (fps_ptr) break;
+        if (inspect_unity_memory(uinfo)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    if (!fps_ptr) return;
+    if (uinfo.rw_ranges.empty()) return;
+
+    volatile int32_t* target_ptr = get_safe_unity_ptr(uinfo, TARGET_OFFSET);
+    if (!target_ptr) return;
 
     while (true) {
-        int32_t cur = *fps_ptr;
+        int32_t cur = *target_ptr;
         if (cur == 30 || cur == 60) {
-            *fps_ptr = TARGET_FPS;
+            *target_ptr = TARGET_FPS;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 }
 
@@ -132,7 +179,7 @@ public:
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs* args) override {
         if (is_target) {
-            std::thread(fps_lock_worker).detach();
+            std::thread(memory_fps_worker).detach();
         }
     }
 

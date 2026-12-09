@@ -35,8 +35,9 @@ jobs:
         run: |
           mkdir -p out/zygisk
           cp build/arm64-v8a.so out/zygisk/arm64-v8a.so
-          printf "id=petit_planet_fps_unlocker\nname=Petit Planet FPS Unlocker\nversion=v1.3\nversionCode=3\nauthor=Custom\ndescription=Unlock 30 FPS cap in com.HoYoverse.Planet\n" > out/module.prop
-          cd out && zip -r9 ../PetitPlanetFPSUnlocker.zip module.prop zygisk/
+          printf "id=petit_planet_fps_unlocker\nname=Petit Planet 90 FPS Unlocker\nversion=v2.3\nversionCode=23\nauthor=17for26.\ndescription=Bypasses the 30 FPS lock in Petit Planet (com.HoYoverse.Planet) to deliver a fluid 90 FPS experience via Pairip-safe direct RAM locking.\n" > out/module.prop
+          printf "#!/system/bin/sh\nui_print \"********************************************\"\nui_print \"      Petit Planet 90 FPS Unlocker          \"\nui_print \"      Version : v2.3                        \"\nui_print \"      Author  : 17for26.                    \"\nui_print \"********************************************\"\nui_print \" \"\nui_print \"- Target App  : com.HoYoverse.Planet\"\nui_print \"- Frame Limit : 90 FPS (Unlocked)\"\nui_print \"- Method      : Direct RAM Variable Lock\"\nui_print \"- Security    : Pairip-Safe & Zero-Log\"\nui_print \" \"\nif [ \"\$ARCH\" != \"arm64\" ]; then\n  abort \"! Unsupported architecture: \$ARCH (arm64-v8a required)\"\nfi\nui_print \"- Installing Zygisk arm64-v8a library...\"\nui_print \"- Done! Reboot your device to apply.\"\nui_print \"********************************************\"\n" > out/customize.sh
+          cd out && zip -r9 ../PetitPlanetFPSUnlocker.zip module.prop customize.sh zygisk/
 
       - name: Upload Module Artifact
         uses: actions/upload-artifact@v4

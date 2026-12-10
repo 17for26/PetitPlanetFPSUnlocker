@@ -27,4 +27,4 @@ Modifying game memory at runtime carries inherent risks against game terms of se
 - Built with [Zygisk](https://github.com/topjohnwu/zygisk-module-sample)
 
 ## License
-Released into the public domain under [The Unlicense](LICENSE).
+Licensed under the [MIT License](LICENSE).

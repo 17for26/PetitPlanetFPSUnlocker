@@ -8,7 +8,7 @@
 #include <elf.h>
 #include "zygisk.hpp"
 
-static constexpr int32_t TARGET_FPS = 90;
+static constexpr int32_t TARGET_FPS = 60;
 static constexpr uintptr_t TARGET_OFFSET = 0x19a2fd0;
 
 struct RawMap {
@@ -180,7 +180,7 @@ static void memory_fps_worker() {
 
     while (true) {
         int32_t cur = *target_ptr;
-        if (cur == 30 || cur == 60) {
+        if (cur == 30) {
             *target_ptr = TARGET_FPS;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(150));

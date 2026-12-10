@@ -19,8 +19,8 @@ jobs:
     env:
       MOD_ID: petit_planet_fps_unlocker
       MOD_NAME: Petit Planet 60 FPS Unlocker
-      MOD_VERSION: v2.4
-      MOD_VERCODE: 24
+      MOD_VERSION: v1.0
+      MOD_VERCODE: 10
       MOD_AUTHOR: 17 for 26.
 
     steps:

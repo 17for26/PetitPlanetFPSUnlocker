@@ -3,48 +3,98 @@ name: Build Zygisk Module
 on:
   push:
   workflow_dispatch:
+    inputs:
+      enable_log:
+        description: 'Build dengan debug logcat (-DENABLE_LOG=ON)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      MOD_ID: petit_planet_fps_unlocker
+      MOD_NAME: Petit Planet 60 FPS Unlocker
+      MOD_VERSION: v2.4
+      MOD_VERCODE: 24
+      MOD_AUTHOR: 17 for 26.
+
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Download Zygisk & And64InlineHook
+      - name: Prepare Zygisk Header
         run: |
-          mkdir -p include src
-          curl -fSL https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/master/module/jni/zygisk.hpp -o include/zygisk.hpp
-          sed -i 's/ZYGISK_API_VERSION 5/ZYGISK_API_VERSION 4/' include/zygisk.hpp
-          curl -fSL https://raw.githubusercontent.com/Rprop/And64InlineHook/master/And64InlineHook.hpp -o include/And64InlineHook.hpp
-          curl -fSL https://raw.githubusercontent.com/Rprop/And64InlineHook/master/And64InlineHook.cpp -o src/And64InlineHook.cpp
+          if [ ! -f include/zygisk.hpp ]; then
+            mkdir -p include
+            curl -fSL https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/master/module/jni/zygisk.hpp -o include/zygisk.hpp
+            sed -i 's/ZYGISK_API_VERSION 5/ZYGISK_API_VERSION 4/' include/zygisk.hpp
+          fi
+          grep -q '#define ZYGISK_API_VERSION 4' include/zygisk.hpp
 
       - name: Compile Native Library
         run: |
           NDK_PATH="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          mkdir -p build && cd build
-          cmake .. \
+          cmake -B build \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DANDROID_STL=c++_static \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build . -j$(nproc)
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_LOG=${{ inputs.enable_log && 'ON' || 'OFF' }}
+          cmake --build build -j"$(nproc)"
 
       - name: Package Module ZIP
         run: |
-          mkdir -p out/zygisk
+          mkdir -p out/zygisk out/META-INF/com/google/android
           cp build/arm64-v8a.so out/zygisk/arm64-v8a.so
-          printf "id=petit_planet_fps_unlocker\nname=Petit Planet 60 FPS Unlocker\nversion=v2.4\nversionCode=24\nauthor=17 for 26.\ndescription=Bypasses the 30 FPS lock in Petit Planet to deliver a fluid 60 FPS experience via Pairip-safe direct RAM locking.\n" > out/module.prop
+
+          curl -fSL https://raw.githubusercontent.com/topjohnwu/Magisk/master/scripts/module_installer.sh \
+            -o out/META-INF/com/google/android/update-binary
+          echo "#MAGISK" > out/META-INF/com/google/android/updater-script
+
+          cat << EOF > out/module.prop
+          id=$MOD_ID
+          name=$MOD_NAME
+          version=$MOD_VERSION
+          versionCode=$MOD_VERCODE
+          author=$MOD_AUTHOR
+          description=Unlocks 60 FPS in Petit Planet by patching the target frame rate variable in libunity.so.
+          EOF
+
           if [ -f banner.png ]; then
             cp banner.png out/banner.png
-            printf "banner=banner.png\n" >> out/module.prop
+            echo "banner=banner.png" >> out/module.prop
           fi
-          printf "#!/system/bin/sh\nui_print \"********************************************\"\nui_print \"      Petit Planet 60 FPS Unlocker          \"\nui_print \"      Version : v2.4                        \"\nui_print \"      Author  : 17 for 26.                  \"\nui_print \"********************************************\"\nui_print \" \"\nui_print \"- Target Game : Petit Planet\"\nui_print \"- Frame Limit : 60 FPS (Unlocked)\"\nui_print \"- Method      : Direct RAM Variable Lock\"\nui_print \"- Security    : Pairip-Safe & Zero-Log\"\nui_print \" \"\nif [ \"\$ARCH\" != \"arm64\" ]; then\n  abort \"! Unsupported architecture: \$ARCH (arm64-v8a required)\"\nfi\nui_print \"- Installing Zygisk arm64-v8a library...\"\nui_print \"- Done! Reboot your device to apply.\"\nui_print \"********************************************\"\n" > out/customize.sh
-          cd out && zip -r9 ../PetitPlanetFPSUnlocker.zip .
+
+          cat << EOF > out/customize.sh
+          #!/system/bin/sh
+          ui_print "********************************************"
+          ui_print "      $MOD_NAME"
+          ui_print "      Version : $MOD_VERSION"
+          ui_print "      Author  : $MOD_AUTHOR"
+          ui_print "********************************************"
+          ui_print " "
+          ui_print "- Target Game : Petit Planet"
+          ui_print "- Frame Limit : 60 FPS (Unlocked)"
+          ui_print "- Method      : Direct Memory Patch (libunity.so)"
+          ui_print " "
+          if [ "\$ARCH" != "arm64" ]; then
+            abort "! Unsupported architecture: \$ARCH (arm64-v8a required)"
+          fi
+          ui_print "- Installing Zygisk arm64-v8a library..."
+          ui_print "- Done! Reboot your device to apply."
+          ui_print "********************************************"
+          EOF
+
+          (cd out && zip -r9 ../PetitPlanetFPSUnlocker.zip .)
 
       - name: Upload Module Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PetitPlanetFPSUnlocker
+          name: PetitPlanetFPSUnlocker${{ inputs.enable_log && '-debug' || '' }}
           path: PetitPlanetFPSUnlocker.zip

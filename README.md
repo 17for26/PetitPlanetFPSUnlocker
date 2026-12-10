@@ -2,7 +2,7 @@
 
 # Petit Planet 60 FPS Unlocker
 
-A lightweight Zygisk module that bypasses the default 30 FPS cap in **Petit Planet** (`com.HoYoverse.Planet`) and locks it to a steady **60 FPS**.
+A lightweight **Android Zygisk module** for **Magisk**, **KernelSU**, **KernelSU-Next**, and **APatch** that bypasses the default 30 FPS cap in **Petit Planet** (`com.HoYoverse.Planet`) and locks it to a steady **60 FPS**.
 
 ## Notes & Features
 - **Direct Memory Patch:** Modifies the target frame rate variable directly in the writable data segment of `libunity.so` without altering `.text` executable code or using inline hooks.

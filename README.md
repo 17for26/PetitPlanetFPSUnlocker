@@ -15,11 +15,13 @@ A lightweight Zygisk module that bypasses the default 30 FPS cap in **Petit Plan
 - Screen refresh rate set to at least 60Hz (if you use stock ROMs like HyperOS/ColorOS, make sure the built-in game booster isn't throttling the app)
 
 ## Installation
-1. Go to the **Actions** tab in this repository, open the latest successful workflow run, and download the `PetitPlanetFPSUnlocker` artifact.
-2. **Extract the downloaded ZIP once.** GitHub Actions wraps build artifacts inside an outer archive—you need the inner `PetitPlanetFPSUnlocker.zip` file.
-3. Open **KernelSU / KernelSU-Next / APatch / Magisk**, go to the **Modules** tab, and flash the inner `PetitPlanetFPSUnlocker.zip`.
-4. Reboot your device and launch the game.
+1. Go to the [**Releases**](https://github.com/skirklev/PetitPlanetFPSUnlocker/releases/latest) page and download **`PetitPlanetFPSUnlocker.zip`**.
+2. Open **KernelSU**, **KernelSU-Next**, **APatch**, or **Magisk**, then flash the downloaded `.zip` file.
+3. Reboot your device and launch *Petit Planet*.
 
 ## Credits
 - Author: **17 for 26.**
-- Built with [Zygisk](https://github.com/topjohnwu/zygisk-module-sample) and [And64InlineHook](https://github.com/Rprop/And64InlineHook)
+- Built with [Zygisk](https://github.com/topjohnwu/zygisk-module-sample)
+
+## License
+Released into the public domain under [The Unlicense](LICENSE).
